@@ -22,6 +22,16 @@
   #legend .row { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
   #legend .ramp { width: 150px; height: 10px; border-radius: 5px; background: linear-gradient(90deg, #5fd3ff, #38e0b0, #ffe45c, #ff9a3c, #ff2d55); }
   #legend .ramp-l { display: flex; justify-content: space-between; font-size: 11px; color: #555; margin-top: 3px; }
+  #legend { width: 180px; }
+  #legend .seg { display: flex; margin-bottom: 6px; }
+  #legend .seg button { flex: 1; border-radius: 0; padding: 4px 6px; font-size: 12px; }
+  #legend .seg button:first-child { border-radius: 8px 0 0 8px; }
+  #legend .seg button:last-child { border-radius: 0 8px 8px 0; border-left: none; }
+  #legend .seg button.on { background: #0b6bcb; color: #fff; border-color: #0b6bcb; }
+  #legend select, #legend input { font: inherit; font-size: 12px; width: 100%; box-sizing: border-box; margin-bottom: 6px; padding: 3px 4px; border: 1px solid #c9ccd1; border-radius: 6px; background: #fff; }
+  #custom { font-size: 11px; color: #555; }
+  .star { color: #e11d2e; font-size: 15px; }
+  .starpin { color: #e11d2e; font-size: 15px; line-height: 14px; text-align: center; text-shadow: 0 0 2px #fff, 0 0 2px #fff, 0 0 3px #fff; }
   #legend .sw { width: 18px; height: 12px; border-radius: 2px; border: 1px solid rgba(0,0,0,.25); }
   #status { bottom: 22px; right: 10px; padding: 5px 9px; font-size: 12px; color: #444; max-width: 55%; }
   #toast { position: absolute; z-index: 1100; top: 70px; left: 50%; transform: translateX(-50%); background: #222; color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 13px; opacity: 0; transition: opacity .25s; pointer-events: none; }
@@ -45,9 +55,19 @@
 </div>
 
 <div id="legend" class="bar">
-  <b>311 reports</b>
-  <div class="ramp"></div>
-  <div class="ramp-l"><span>Fewer</span><span>More</span></div>
+  <div class="seg"><button id="mHeat" class="on">Heat map</button><button id="mStars">Pins ★</button></div>
+  <select id="range" aria-label="Date range">
+    <option value="all">All time</option>
+    <option value="today">Today</option>
+    <option value="7">Last 7 days</option>
+    <option value="30">Last 30 days</option>
+    <option value="90">Last 90 days</option>
+    <option value="year">This year</option>
+    <option value="custom">Custom dates…</option>
+  </select>
+  <div id="custom" style="display:none">From <input type="date" id="from"> To <input type="date" id="to"></div>
+  <div id="heatKey"><b>311 reports</b><div class="ramp"></div><div class="ramp-l"><span>Fewer</span><span>More</span></div></div>
+  <div id="starKey" style="display:none"><span class="star">★</span> = one reported 311</div>
 </div>
 <div id="status" class="bar">Loading reports…</div>
 <div id="toast"></div>
@@ -187,7 +207,7 @@ const EXT = (() => { const us = [], vs = []; AREA_RING.forEach(p => { const q = 
 
 // ---- Map ----
 const map = L.map('map', {
-  rotate: true, bearing: -BEARING, touchRotate: false, shiftKeyRotate: false, rotateControl: false,
+  rotate: true, bearing: -BEARING, inertia: false, touchRotate: false, shiftKeyRotate: false, rotateControl: false,
   minZoom: 15, maxZoom: 19, doubleClickZoom: false, zoomSnap: 0.25
 });
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -312,18 +332,47 @@ const PAL = (() => { const c = document.createElement('canvas'); c.width = 256; 
 const HB = (() => { const xs = AREA_XY.map(p => p[0]), ys = AREA_XY.map(p => p[1]), pad = HEAT.radius * 1.5;
   return { x0: Math.min(...xs) - pad, x1: Math.max(...xs) + pad, y0: Math.min(...ys) - pad, y1: Math.max(...ys) + pad }; })();
 let heatImg = null;
+let viewMode = 'heat';                       // 'heat' or 'stars'
+const starLayer = L.layerGroup().addTo(map);
+const STAR = L.divIcon({ className: 'starpin', html: '★', iconSize: [16, 16], iconAnchor: [8, 8] });
+function rangeBounds() {   // [from ms, to ms) or null for all time
+  const v = document.getElementById('range').value, now = new Date(), day = 864e5;
+  const sod = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (v === 'all') return null;
+  if (v === 'today') return [sod, sod + day];
+  if (v === 'year') return [new Date(now.getFullYear(), 0, 1).getTime(), Infinity];
+  if (v === 'custom') {
+    const f = document.getElementById('from').value, t = document.getElementById('to').value;
+    return [f ? new Date(f + 'T00:00').getTime() : -Infinity, t ? new Date(t + 'T00:00').getTime() + day : Infinity];
+  }
+  return [sod - (Number(v) - 1) * day, sod + day];
+}
+function rangeLabel() {
+  const s = document.getElementById('range');
+  if (s.value === 'custom') { const f = document.getElementById('from').value, t = document.getElementById('to').value; return (f || '…') + ' to ' + (t || 'today'); }
+  return s.options[s.selectedIndex].text;
+}
+function visiblePoints() {
+  const all = serverPoints.concat(localExtra), r = rangeBounds();
+  if (!r) return all;
+  return all.filter(p => p[2] != null && p[2] >= r[0] && p[2] < r[1]);
+}
 function drawHeat() {
   heatLayer.clearLayers();
   if (heatImg) { map.removeLayer(heatImg); heatImg = null; }
   const counts = {}, tiles = {};
   let outside = 0;
-  serverPoints.concat(localExtra).forEach(([lat, lng]) => {
+  starLayer.clearLayers();
+  const pts = visiblePoints();
+  pts.forEach(([lat, lng]) => {
     const t = tileOf(lat, lng);
     if (!t) { outside++; return; }
     const k = tileKey(t); counts[k] = (counts[k] || 0) + 1; tiles[k] = t;
   });
   const keys = Object.keys(counts);
-  if (keys.length) {
+  if (viewMode === 'stars') {
+    pts.forEach(([lat, lng]) => { if (tileOf(lat, lng)) L.marker([lat, lng], { icon: STAR, interactive: false, keyboard: false, zIndexOffset: -1000 }).addTo(starLayer); });
+  } else if (keys.length) {
     const W = Math.round((HB.x1 - HB.x0) * HEAT.px), H = Math.round((HB.y1 - HB.y0) * HEAT.px), R = HEAT.radius * HEAT.px;
     const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
     const g = cv.getContext('2d');
@@ -348,9 +397,9 @@ function drawHeat() {
     g.putImageData(im, 0, 0);
     heatImg = L.imageOverlay(cv.toDataURL(), L.latLngBounds(ll(HB.x0, HB.y0), ll(HB.x1, HB.y1)), { opacity: 0.85, interactive: false }).addTo(map);
   }
-  const total = serverPoints.length + localExtra.length - outside;
+  const total = pts.length - outside;
   document.getElementById('status').textContent =
-    (demoMode ? 'DEMO DATA – not connected to Jotform. ' : '') + total + (total === 1 ? ' report' : ' reports') + ' on the map';
+    (demoMode ? 'DEMO DATA – not connected. ' : '') + total + (total === 1 ? ' report' : ' reports') + ' · ' + rangeLabel();
 }
 
 // ---- Load submitted reports ----
@@ -426,7 +475,7 @@ async function submitPins() {
     const r = await fetch(DATA_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(payload) });
     const j = await r.json();
     if (!j.ok) throw new Error(j.error || 'not saved');
-    payload.pins.forEach(p => localExtra.push([p.lat, p.lng]));
+    payload.pins.forEach(p => localExtra.push([p.lat, p.lng, Date.now()]));
     pins.forEach(p => map.removeLayer(p.marker)); pins = [];
     drawHeat();
     toast('Saved ' + j.saved + (j.saved === 1 ? ' location' : ' locations') + '. Thank you!');
@@ -445,6 +494,21 @@ document.getElementById('undo').onclick = () => { const p = pins[pins.length - 1
 document.getElementById('clear').onclick = () => { if (pins.length && confirm('Remove all ' + pins.length + ' pins?')) { pins.slice().forEach(p => map.removeLayer(p.marker)); pins = []; refreshPinUI(); pushValueToJotform(); } };
 document.getElementById('locate').onclick = () => { map.closePopup(); fitArea(); };
 
+
+// View controls: heat map / stars, and date range
+function setMode(m) {
+  viewMode = m;
+  document.getElementById('mHeat').classList.toggle('on', m === 'heat');
+  document.getElementById('mStars').classList.toggle('on', m === 'stars');
+  document.getElementById('heatKey').style.display = m === 'heat' ? '' : 'none';
+  document.getElementById('starKey').style.display = m === 'stars' ? '' : 'none';
+  drawHeat();
+}
+document.getElementById('mHeat').onclick = () => setMode('heat');
+document.getElementById('mStars').onclick = () => setMode('stars');
+document.getElementById('range').onchange = e => { document.getElementById('custom').style.display = e.target.value === 'custom' ? '' : 'none'; drawHeat(); };
+document.getElementById('from').onchange = drawHeat;
+document.getElementById('to').onchange = drawHeat;
 
 refreshPinUI();
 loadPoints();
