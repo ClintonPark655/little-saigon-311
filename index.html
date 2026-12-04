@@ -58,9 +58,9 @@ const DATA_URL = '';
 
 // Approximate Little Saigon area (1st Ave to 14th Ave, E 12th St to Foothill Blvd) plus a little padding.
 // [south, west], [north, east]
-const AREA = L.latLngBounds([37.7770, -122.2590], [37.7995, -122.2275]);
+const AREA = L.latLngBounds([37.7810, -122.2620], [37.8020, -122.2330]);
 // What the map shows when it first opens
-const START_VIEW = L.latLngBounds([37.7815, -122.2535], [37.7975, -122.2300]);
+const START_VIEW = L.latLngBounds([37.7860, -122.2560], [37.7985, -122.2380]);
 
 // Heat map cell size (about 175 m / roughly one city block each)
 const LAT_STEP = 0.0016, LNG_STEP = 0.0020;
@@ -183,7 +183,7 @@ function drawHeat() {
 async function loadPoints() {
   if (demoMode) {
     // Made-up sample points so you can preview the colors
-    const seeds = [[37.7893,-122.2441,9],[37.7881,-122.2399,5],[37.7908,-122.2475,3],[37.7869,-122.2357,2],[37.7922,-122.2420,1],[37.7899,-122.2330,6]];
+    const seeds = [[37.7945,-122.2500,9],[37.7930,-122.2470,5],[37.7915,-122.2445,3],[37.7960,-122.2525,2],[37.7905,-122.2425,1],[37.7938,-122.2485,6]];
     serverPoints = [];
     seeds.forEach(([la, lo, n]) => { for (let i = 0; i < n; i++) serverPoints.push([la + (Math.random() - .5) * .0008, lo + (Math.random() - .5) * .001]); });
     drawHeat(); return;
