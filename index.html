@@ -43,7 +43,7 @@
 </div>
 
 <div id="legend" class="bar">
-  <b>311 reports per block</b>
+  <b>311 reports per tile</b>
 </div>
 <div id="status" class="bar">Loading reports…</div>
 <div id="toast"></div>
@@ -58,17 +58,30 @@
 // URL of your deployed Apps Script web app (see Code.gs). Leave as '' to run in demo mode.
 const DATA_URL = 'https://script.google.com/macros/s/AKfycbxZUiSkQZDEu5gO7NPc-iwGoR10FG8zsMFdNvl8JyS1lUnftw9hi8Qt6cKQAlgRD-c2/exec';
 
-// The map is rotated so Foothill Blvd / E 12th St run left-to-right and the avenues run up-and-down.
-// Everything is measured from the corner of 1st Ave & E 12th St, along the street direction (u) and the avenue direction (v).
-const ORIGIN = { lat: 37.79827, lng: -122.2582 };  // 1st Ave & E 12th St
-const BEARING = 45;      // compass direction the avenues point (degrees, NE = 45). This is also how far the map is turned.
-const CELL = 120;        // heat map square size in meters (about one city block)
+// Map is turned so Foothill / E 12th run left-right and the avenues run up-down.
+const BEARING = 45;
 
-// Allowed area in meters from ORIGIN: u = along the streets (1st Ave -> 14th Ave), v = along the avenues (E 12th St -> Foothill Blvd).
-// The real Little Saigon strip is roughly u 0..1470, v 0..390. This adds a margin.
-const AREA = { u0: -200, u1: 1700, v0: -300, v1: 600 };
-// What the map shows when it first opens
-const START = { u0: -100, u1: 1570, v0: -130, v1: 520 };
+// Street grid of the tracked area, from OpenStreetMap intersections.
+// CORNERS[avenue][street] = [lat, lng] of where that avenue crosses that street.
+const AVENUES = ['1st Ave','2nd Ave','3rd Ave','4th Ave','5th Ave','6th Ave','7th Ave','8th Ave','9th Ave','10th Ave','11th Ave','12th Ave','13th Ave','14th Ave'];
+const STREETS = ['E 12th St','International Blvd','E 15th St','Foothill Blvd'];
+const CORNERS = [
+  [[37.798169,-122.258154],[37.798687,-122.257186],[37.799355,-122.256244],[37.800065,-122.255099]],
+  [[37.797273,-122.257309],[37.797959,-122.25635],[37.798615,-122.255414],[37.79934,-122.254416]],
+  [[37.796552,-122.256472],[37.797224,-122.255523],[37.79788,-122.254586],[37.798541,-122.253664]],
+  [[37.795813,-122.255641],[37.796492,-122.254688],[37.797149,-122.253754],[37.797801,-122.252837]],
+  [[37.795081,-122.254809],[37.79575,-122.253868],[37.796412,-122.252926],[37.797069,-122.252004]],
+  [[37.794348,-122.253975],[37.79502,-122.253026],[37.795678,-122.252099],[37.796334,-122.251173]],
+  [[37.793613,-122.253153],[37.794293,-122.2522],[37.794944,-122.251269],[37.795608,-122.250357]],
+  [[37.79288,-122.252317],[37.793548,-122.251379],[37.794211,-122.250435],[37.794868,-122.249514]],
+  [[37.792147,-122.251493],[37.792825,-122.25054],[37.793479,-122.24961],[37.794135,-122.248686]],
+  [[37.791407,-122.250662],[37.792085,-122.249709],[37.792739,-122.248772],[37.793394,-122.247856]],
+  [[37.790675,-122.249827],[37.791353,-122.248879],[37.792008,-122.24795],[37.792663,-122.247024]],
+  [[37.789943,-122.249005],[37.790619,-122.248052],[37.79128,-122.247124],[37.791928,-122.246194]],
+  [[37.789206,-122.248172],[37.789892,-122.24721],[37.79054,-122.246287],[37.79121,-122.245338]],
+  [[37.788447,-122.246896],[37.789414,-122.246179],[37.790063,-122.245347],[37.790904,-122.244004]]
+];
+const SPLIT = 3;   // each block is split SPLIT x SPLIT: 4 corners, 4 mid-block sides, 1 middle
 
 // Color bins: [minimum count, color, label]. Light = few reports, dark = many.
 const BINS = [
@@ -86,50 +99,131 @@ const REFRESH_MS = 5 * 60 * 1000;
 const inJotform = window.self !== window.top && typeof JFCustomWidget !== 'undefined';
 const demoMode = !DATA_URL;
 
-// ---- Street-aligned coordinates ----
-const KX = 111320 * Math.cos(ORIGIN.lat * Math.PI / 180), KY = 110574;
+// ---- Local meters (x east, y north) around the area, and street-aligned u/v for framing ----
+const O = CORNERS[0][0];
+const KX = 111320 * Math.cos(O[0] * Math.PI / 180), KY = 110574;
 const SIN = Math.sin(BEARING * Math.PI / 180), COS = Math.cos(BEARING * Math.PI / 180);
-function toUV(lat, lng) {
-  const x = (lng - ORIGIN.lng) * KX, y = (lat - ORIGIN.lat) * KY;
-  return { u: x * COS - y * SIN, v: x * SIN + y * COS };
+const xy = (lat, lng) => [(lng - O[1]) * KX, (lat - O[0]) * KY];
+const ll = (x, y) => L.latLng(O[0] + y / KY, O[1] + x / KX);
+const toUV = (lat, lng) => { const [x, y] = xy(lat, lng); return { u: x * COS - y * SIN, v: x * SIN + y * COS }; };
+const uvToLL = (u, v) => ll(u * COS + v * SIN, -u * SIN + v * COS);
+
+// ---- Blocks and tiles ----
+const C = CORNERS.map(r => r.map(p => xy(p[0], p[1])));
+const blocks = [];
+for (let a = 0; a < AVENUES.length - 1; a++) for (let s = 0; s < STREETS.length - 1; s++) {
+  blocks.push({ a, s, p00: C[a][s], p10: C[a + 1][s], p01: C[a][s + 1], p11: C[a + 1][s + 1] });
 }
-function toLL(u, v) {
-  const x = u * COS + v * SIN, y = -u * SIN + v * COS;
-  return L.latLng(ORIGIN.lat + y / KY, ORIGIN.lng + x / KX);
+function bil(b, S, T) {   // point at (S along avenues->next avenue, T along street->next street)
+  return [0, 1].map(k => (1 - S) * (1 - T) * b.p00[k] + S * (1 - T) * b.p10[k] + (1 - S) * T * b.p01[k] + S * T * b.p11[k]);
 }
-function inArea(ll) {
-  const p = toUV(ll.lat, ll.lng);
-  return p.u >= AREA.u0 && p.u <= AREA.u1 && p.v >= AREA.v0 && p.v <= AREA.v1;
+function inPoly(pt, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i], [xj, yj] = poly[j];
+    if ((yi > pt[1]) !== (yj > pt[1]) && pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
 }
+function invBil(b, pt) {  // Newton's method for (S,T)
+  let S = .5, T = .5;
+  for (let it = 0; it < 12; it++) {
+    const p = bil(b, S, T);
+    const dS = [0, 1].map(k => (1 - T) * (b.p10[k] - b.p00[k]) + T * (b.p11[k] - b.p01[k]));
+    const dT = [0, 1].map(k => (1 - S) * (b.p01[k] - b.p00[k]) + S * (b.p11[k] - b.p10[k]));
+    const ex = p[0] - pt[0], ey = p[1] - pt[1], det = dS[0] * dT[1] - dS[1] * dT[0];
+    S -= (ex * dT[1] - ey * dT[0]) / det; T -= (dS[0] * ey - dS[1] * ex) / det;
+  }
+  return [Math.min(.9999, Math.max(0, S)), Math.min(.9999, Math.max(0, T))];
+}
+function tileOf(lat, lng) {
+  const pt = xy(lat, lng);
+  for (const b of blocks) {
+    if (!inPoly(pt, [b.p00, b.p10, b.p11, b.p01])) continue;
+    const [S, T] = invBil(b, pt);
+    return { b, c: Math.floor(S * SPLIT), r: Math.floor(T * SPLIT) };
+  }
+  return null;
+}
+function tilePoly(t) {
+  const { b, c, r } = t, s0 = c / SPLIT, s1 = (c + 1) / SPLIT, t0 = r / SPLIT, t1 = (r + 1) / SPLIT;
+  const pts = [];
+  const N = 4; // a few points per edge so shapes follow the block
+  for (let i = 0; i <= N; i++) pts.push(bil(b, s0 + (s1 - s0) * i / N, t0));
+  for (let i = 1; i <= N; i++) pts.push(bil(b, s1, t0 + (t1 - t0) * i / N));
+  for (let i = N - 1; i >= 0; i--) pts.push(bil(b, s0 + (s1 - s0) * i / N, t1));
+  for (let i = N - 1; i >= 1; i--) pts.push(bil(b, s0, t0 + (t1 - t0) * i / N));
+  return pts.map(p => ll(p[0], p[1]));
+}
+function tileLabel(t) {
+  const { b, c, r } = t, last = SPLIT - 1;
+  const av = c === 0 ? AVENUES[b.a] : c === last ? AVENUES[b.a + 1] : null;
+  const st = r === 0 ? STREETS[b.s] : r === last ? STREETS[b.s + 1] : null;
+  if (av && st) return 'Corner of ' + av + ' & ' + st;
+  if (av) return av + ' side, mid-block';
+  if (st) return st + ' side, mid-block';
+  return 'Middle of block';
+}
+function blockLabel(b) {
+  return AVENUES[b.a].replace(' Ave', '') + '–' + AVENUES[b.a + 1] + ', ' + STREETS[b.s] + ' to ' + STREETS[b.s + 1];
+}
+const tileKey = t => t.b.a + '_' + t.b.s + '_' + t.c + '_' + t.r;
+
+// Outline of the whole tracked area
+const AREA_RING = [];
+for (let a = 0; a < AVENUES.length; a++) AREA_RING.push(CORNERS[a][0]);
+for (let s = 1; s < STREETS.length; s++) AREA_RING.push(CORNERS[AVENUES.length - 1][s]);
+for (let a = AVENUES.length - 2; a >= 0; a--) AREA_RING.push(CORNERS[a][STREETS.length - 1]);
+for (let s = STREETS.length - 2; s >= 1; s--) AREA_RING.push(CORNERS[0][s]);
+const AREA_XY = AREA_RING.map(p => xy(p[0], p[1]));
+function inArea(latlng) { return inPoly(xy(latlng.lat, latlng.lng), AREA_XY); }
+
+// Area extent in street-aligned meters (for framing the view)
+const EXT = (() => { const us = [], vs = []; AREA_RING.forEach(p => { const q = toUV(p[0], p[1]); us.push(q.u); vs.push(q.v); });
+  return { u0: Math.min(...us), u1: Math.max(...us), v0: Math.min(...vs), v1: Math.max(...vs) }; })();
 
 // ---- Map ----
 const map = L.map('map', {
   rotate: true, bearing: -BEARING, touchRotate: false, shiftKeyRotate: false, rotateControl: false,
-  minZoom: 13, maxZoom: 19, doubleClickZoom: false, zoomSnap: 0.5
+  minZoom: 15, maxZoom: 19, doubleClickZoom: false, zoomSnap: 0.5
 });
-
-// Street map from OpenStreetMap (free, no API key): streets, parks, businesses, landmarks.
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
 }).addTo(map);
 
-function fitTo(r) {
-  const size = map.getSize();
-  const wM = r.u1 - r.u0, hM = r.v1 - r.v0;
-  const need = Math.max(wM / Math.max(size.x, 200), hM / Math.max(size.y - 90, 200)); // meters per pixel
-  let z = Math.log2(156543.03 * Math.cos(ORIGIN.lat * Math.PI / 180) / need);
-  z = Math.max(map.getMinZoom(), Math.min(17, Math.floor(z * 2) / 2));
-  map.setView(toLL((r.u0 + r.u1) / 2, (r.v0 + r.v1) / 2), z, { animate: false });
+function fitArea() {
+  const size = map.getSize(), pad = 40;
+  const need = Math.max((EXT.u1 - EXT.u0) / Math.max(size.x - pad, 200), (EXT.v1 - EXT.v0) / Math.max(size.y - 150, 150));
+  let z = Math.log2(156543.03 * Math.cos(O[0] * Math.PI / 180) / need);
+  z = Math.max(14, Math.min(18, Math.floor(z * 2) / 2));
+  map.setMinZoom(Math.min(15, z));
+  map.setView(uvToLL((EXT.u0 + EXT.u1) / 2, (EXT.v0 + EXT.v1) / 2 + 15), z, { animate: false });
 }
-fitTo(START);
+fitArea();
 
-// Keep the map from being dragged far away from the area
+// Keep the view on the area
 map.on('moveend', () => {
   const p = toUV(map.getCenter().lat, map.getCenter().lng);
-  const u = Math.min(AREA.u1, Math.max(AREA.u0, p.u)), v = Math.min(AREA.v1, Math.max(AREA.v0, p.v));
-  if (u !== p.u || v !== p.v) map.panTo(toLL(u, v), { animate: true, duration: 0.25 });
+  const u = Math.min(EXT.u1, Math.max(EXT.u0, p.u)), v = Math.min(EXT.v1, Math.max(EXT.v0, p.v));
+  if (Math.abs(u - p.u) > 1 || Math.abs(v - p.v) > 1) map.panTo(uvToLL(u, v), { animate: true, duration: 0.25 });
 });
+
+// Grey out everything outside Little Saigon
+L.polygon([[[-85, -180], [-85, 180], [85, 180], [85, -180]], AREA_RING], {
+  stroke: false, fillColor: '#ffffff', fillOpacity: 0.72, interactive: false
+}).addTo(map);
+L.polygon(AREA_RING, { color: '#1f2937', weight: 2, fill: false, interactive: false }).addTo(map);
+
+// Faint tile grid (shown when zoomed in) and block outlines
+const gridLayer = L.layerGroup();
+blocks.forEach(b => {
+  for (let c = 0; c < SPLIT; c++) for (let r = 0; r < SPLIT; r++)
+    L.polygon(tilePoly({ b, c, r }), { color: '#4b5563', weight: 0.6, opacity: .45, dashArray: '2 3', fill: false, interactive: false }).addTo(gridLayer);
+  L.polygon([b.p00, b.p10, b.p11, b.p01].map(p => ll(p[0], p[1])), { color: '#374151', weight: 1, opacity: .5, fill: false, interactive: false }).addTo(gridLayer);
+});
+function syncGrid() { if (map.getZoom() >= 16) gridLayer.addTo(map); else map.removeLayer(gridLayer); }
+map.on('zoomend', syncGrid); syncGrid();
 
 const heatLayer = L.layerGroup().addTo(map);
 
@@ -156,13 +250,17 @@ function refreshPinUI() {
   document.getElementById('undo').disabled = !pins.length;
   document.getElementById('clear').disabled = !pins.length;
 }
+function describe(latlng) {
+  const t = tileOf(latlng.lat, latlng.lng);
+  return t ? tileLabel(t) + ' (' + blockLabel(t.b) + ')' : 'Outside the tracked area';
+}
 function addPin(latlng, silent) {
-  if (!inArea(latlng)) { toast('That spot is outside the Little Saigon map area.'); return; }
+  if (!inArea(latlng)) { toast('That spot is outside the Little Saigon area (1st–14th Ave, E 12th St–Foothill).'); return; }
   const marker = L.marker(latlng, { draggable: true, icon: pinIcon(pins.length + 1) }).addTo(map);
-  const pin = { marker };
+  const pin = { marker, last: latlng };
   marker.on('click', () => {
     const box = document.createElement('div');
-    box.innerHTML = '<div><b>Pin ' + (pins.indexOf(pin) + 1) + '</b></div>';
+    box.innerHTML = '<div><b>Pin ' + (pins.indexOf(pin) + 1) + '</b><br><span style="color:#444">' + describe(marker.getLatLng()) + '</span></div>';
     const del = document.createElement('button');
     del.className = 'popup-btn danger'; del.textContent = 'Delete this pin';
     del.onclick = () => { removePin(pin); map.closePopup(); };
@@ -170,11 +268,13 @@ function addPin(latlng, silent) {
     marker.bindPopup(box).openPopup();
   });
   marker.on('dragend', () => {
-    if (!inArea(marker.getLatLng())) { toast('Pin must stay inside the map area.'); }
+    if (!inArea(marker.getLatLng())) { toast('Pins must stay inside the Little Saigon area.'); marker.setLatLng(pin.last); }
+    pin.last = marker.getLatLng();
     pushValueToJotform();
   });
   pins.push(pin);
   refreshPinUI();
+  toast(describe(latlng));
   if (!silent) pushValueToJotform();
 }
 function removePin(pin) {
@@ -183,8 +283,10 @@ function removePin(pin) {
   refreshPinUI(); pushValueToJotform();
 }
 function pinValue() {
-  // Stored in the Jotform submission as plain text, e.g. "37.789012,-122.243001 | 37.790001,-122.241500"
-  return pins.map(p => { const ll = p.marker.getLatLng(); return ll.lat.toFixed(6) + ',' + ll.lng.toFixed(6); }).join(' | ');
+  // Stored in the Jotform submission as text, one pin per line, e.g.
+  // "37.794348,-122.253975 (Corner of 6th Ave & E 12th St)"
+  return pins.map(p => { const l = p.marker.getLatLng(), t = tileOf(l.lat, l.lng);
+    return l.lat.toFixed(6) + ',' + l.lng.toFixed(6) + (t ? ' (' + tileLabel(t) + ', ' + blockLabel(t.b) + ')' : ''); }).join(' | ');
 }
 function parseValue(v) {
   const out = [], re = /(-?\d{1,3}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)/g; let m;
@@ -192,38 +294,39 @@ function parseValue(v) {
   return out;
 }
 
-// ---- Heat map (squares lined up with the streets) ----
+// ---- Heat map (3x3 tiles per block) ----
 function colorFor(n) {
   let c = null; BINS.forEach(b => { if (n >= b[0]) c = b[1]; }); return c;
 }
 function drawHeat() {
   heatLayer.clearLayers();
-  const counts = {};
+  const counts = {}, tiles = {};
+  let outside = 0;
   serverPoints.concat(localExtra).forEach(([lat, lng]) => {
-    const p = toUV(lat, lng);
-    const k = Math.floor(p.u / CELL) + '_' + Math.floor(p.v / CELL);
-    counts[k] = (counts[k] || 0) + 1;
+    const t = tileOf(lat, lng);
+    if (!t) { outside++; return; }
+    const k = tileKey(t); counts[k] = (counts[k] || 0) + 1; tiles[k] = t;
   });
   Object.keys(counts).forEach(k => {
-    const [i, j] = k.split('_').map(Number), n = counts[k], color = colorFor(n);
+    const n = counts[k], color = colorFor(n), t = tiles[k];
     if (!color) return;
-    const u = i * CELL, v = j * CELL;
-    L.polygon([toLL(u, v), toLL(u + CELL, v), toLL(u + CELL, v + CELL), toLL(u, v + CELL)], {
-      color: color, weight: 1, opacity: .9, fillColor: color, fillOpacity: .5, interactive: true
-    }).bindTooltip(n + (n === 1 ? ' report' : ' reports') + ' in this area', { sticky: true }).addTo(heatLayer);
+    L.polygon(tilePoly(t), { color: color, weight: 1, opacity: .95, fillColor: color, fillOpacity: .6, interactive: true })
+      .bindTooltip('<b>' + n + (n === 1 ? ' report' : ' reports') + '</b><br>' + tileLabel(t) + '<br><span style="color:#666">' + blockLabel(t.b) + '</span>', { sticky: true })
+      .addTo(heatLayer);
   });
-  const total = serverPoints.length + localExtra.length;
+  const total = serverPoints.length + localExtra.length - outside;
   document.getElementById('status').textContent =
-    (demoMode ? 'DEMO DATA – not connected to Jotform. ' : '') + total + ' reports on the map';
+    (demoMode ? 'DEMO DATA – not connected to Jotform. ' : '') + total + (total === 1 ? ' report' : ' reports') + ' on the map';
 }
 
 // ---- Load submitted reports ----
 async function loadPoints() {
   if (demoMode) {
-    // Made-up sample points (street-aligned meters) so you can preview the colors
-    const seeds = [[200, 100, 9], [520, 190, 5], [900, 140, 3], [330, 300, 2], [1200, 250, 1], [700, 60, 6]];
     serverPoints = [];
-    seeds.forEach(([u, v, n]) => { for (let i = 0; i < n; i++) { const ll = toLL(u + (Math.random() - .5) * 90, v + (Math.random() - .5) * 90); serverPoints.push([ll.lat, ll.lng]); } });
+    [[5, 0, 0, 0, 6], [5, 0, 1, 0, 3], [6, 1, 2, 2, 4], [2, 2, 0, 1, 2], [9, 0, 1, 2, 9]].forEach(([a, s, c, r, n]) => {
+      const b = blocks.find(x => x.a === a && x.s === s);
+      for (let i = 0; i < n; i++) { const p = bil(b, (c + .2 + Math.random() * .6) / SPLIT, (r + .2 + Math.random() * .6) / SPLIT); const q = ll(p[0], p[1]); serverPoints.push([q.lat, q.lng]); }
+    });
     drawHeat(); return;
   }
   try {
@@ -251,7 +354,7 @@ function onSubmitted() {
 if (inJotform) {
   JFCustomWidget.subscribe('ready', () => {
     try { JFCustomWidget.requestFrameResize({ height: 560 }); } catch (e) {}
-    setTimeout(() => { map.invalidateSize(); fitTo(START); }, 300);
+    setTimeout(() => { map.invalidateSize(); fitArea(); }, 300);
   });
   // When someone opens an existing submission to edit it, load its pins back onto the map
   JFCustomWidget.subscribe('populate', data => {
@@ -278,7 +381,7 @@ document.getElementById('clear').onclick = () => { if (pins.length && confirm('R
 document.getElementById('locate').onclick = () => {
   if (!navigator.geolocation) { toast('Location is not available on this device.'); return; }
   navigator.geolocation.getCurrentPosition(
-    pos => { const ll = L.latLng(pos.coords.latitude, pos.coords.longitude); if (inArea(ll)) map.setView(ll, 17); else toast('You appear to be outside the map area.'); },
+    pos => { const p = L.latLng(pos.coords.latitude, pos.coords.longitude); if (inArea(p)) map.setView(p, 18); else toast('You appear to be outside the Little Saigon area.'); },
     () => toast('Could not get your location.'), { enableHighAccuracy: true, timeout: 8000 });
 };
 
