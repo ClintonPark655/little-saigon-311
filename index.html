@@ -36,11 +36,11 @@
 <div id="map"></div>
 
 <div id="toolbar" class="bar">
-  <div class="hint"><b>Tap the map</b> to drop a pin where you reported a 311. Drag a pin to move it. Tap a pin to delete it.</div>
+  <div class="hint"><b>Tap the map</b> to drop a pin where you reported a 311. Drag a pin to move it. Tap a pin to delete it. Then press <b>Submit locations</b>.</div>
   <button id="undo">Undo last</button>
   <button id="clear" class="danger">Clear all</button>
   <button id="locate">Reset view</button>
-  <button id="testsubmit" class="primary" style="display:none">Submit (preview)</button>
+  <button id="submit" class="primary">Submit locations</button>
   <span id="count">0 pins</span>
 </div>
 
@@ -252,6 +252,7 @@ function refreshPinUI() {
   document.getElementById('count').textContent = pins.length + (pins.length === 1 ? ' pin' : ' pins');
   document.getElementById('undo').disabled = !pins.length;
   document.getElementById('clear').disabled = !pins.length;
+  const sb = document.getElementById('submit'); if (sb && !sb.dataset.busy) { sb.disabled = !pins.length; if (!sb.dataset.arm) sb.textContent = 'Submit locations'; }
 }
 function describe(latlng) {
   const t = tileOf(latlng.lat, latlng.lng);
@@ -394,11 +395,42 @@ if (inJotform) {
     JFCustomWidget.sendSubmit({ valid: true, value: pinValue() });
     onSubmitted();
   });
-} else {
-  // Preview outside Jotform: show a test button
-  const b = document.getElementById('testsubmit'); b.style.display = '';
-  b.onclick = () => { if (!pins.length) { toast('Drop at least one pin first.'); return; } onSubmitted(); pins.forEach(p => map.removeLayer(p.marker)); pins = []; refreshPinUI(); toast('Preview only: nothing was saved.'); };
 }
+
+// ---- Submit pins straight to the reports Sheet (works on the public page and inside the Jotform embed) ----
+const submitBtn = document.getElementById('submit');
+async function submitPins() {
+  if (!pins.length) { toast('Drop at least one pin first.'); return; }
+  if (!submitBtn.dataset.arm) {   // first tap asks for confirmation
+    submitBtn.dataset.arm = '1';
+    submitBtn.textContent = 'Tap again to submit ' + pins.length + (pins.length === 1 ? ' location' : ' locations');
+    clearTimeout(submitPins._t);
+    submitPins._t = setTimeout(() => { delete submitBtn.dataset.arm; refreshPinUI(); }, 5000);
+    return;
+  }
+  clearTimeout(submitPins._t); delete submitBtn.dataset.arm;
+  submitBtn.dataset.busy = '1'; submitBtn.disabled = true; submitBtn.textContent = 'Saving…';
+  const payload = {
+    source: window.self !== window.top ? 'embedded (Jotform)' : 'map page',
+    pins: pins.map(p => { const l = p.marker.getLatLng(), t = tileOf(l.lat, l.lng);
+      return { lat: +l.lat.toFixed(6), lng: +l.lng.toFixed(6), tile: t ? tileLabel(t) : '', block: t ? blockLabel(t.b) : '' }; })
+  };
+  try {
+    const r = await fetch(DATA_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(payload) });
+    const j = await r.json();
+    if (!j.ok) throw new Error(j.error || 'not saved');
+    payload.pins.forEach(p => localExtra.push([p.lat, p.lng]));
+    pins.forEach(p => map.removeLayer(p.marker)); pins = [];
+    drawHeat();
+    toast('Saved ' + j.saved + (j.saved === 1 ? ' location' : ' locations') + '. Thank you!');
+    setTimeout(loadPoints, 2000);
+  } catch (e) {
+    toast('Could not save: ' + e.message);
+  } finally {
+    delete submitBtn.dataset.busy; refreshPinUI();
+  }
+}
+submitBtn.onclick = submitPins;
 
 // ---- Wire up UI ----
 map.on('click', e => addPin(e.latlng));
