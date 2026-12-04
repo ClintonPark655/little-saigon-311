@@ -200,17 +200,24 @@ function fitArea() {
   const need = Math.max((EXT.u1 - EXT.u0) / Math.max(size.x - pad, 200), (EXT.v1 - EXT.v0) / Math.max(size.y - 190, 150));
   let z = Math.log2(156543.03 * Math.cos(O[0] * Math.PI / 180) / need);
   z = Math.max(14, Math.min(18, Math.floor(z * 4) / 4));
-  map.setMinZoom(Math.min(15, z));
+  map.setMinZoom(z);   // can't zoom out past the full-area view
   map.setView(uvToLL((EXT.u0 + EXT.u1) / 2, (EXT.v0 + EXT.v1) / 2 + 15), z, { animate: false });
 }
 fitArea();
 
-// Keep the view on the area
-map.on('moveend', () => {
+// Keep the view on the area: the screen can only go a little past the outline
+const EDGE = 60;   // meters of slack allowed past the outline
+function clampCenter() {
+  const z = map.getZoom(), size = map.getSize();
+  const mpp = 156543.03 * Math.cos(O[0] * Math.PI / 180) / Math.pow(2, z);   // meters per screen pixel
+  const hu = size.x / 2 * mpp, hv = size.y / 2 * mpp, top = 130 * mpp, bottom = 40 * mpp;   // room for toolbar and legend
   const p = toUV(map.getCenter().lat, map.getCenter().lng);
-  const u = Math.min(EXT.u1, Math.max(EXT.u0, p.u)), v = Math.min(EXT.v1, Math.max(EXT.v0, p.v));
-  if (Math.abs(u - p.u) > 1 || Math.abs(v - p.v) > 1) map.panTo(uvToLL(u, v), { animate: true, duration: 0.25 });
-});
+  const lim = (c, lo, hi) => lo > hi ? (lo + hi) / 2 : Math.min(hi, Math.max(lo, c));
+  const u = lim(p.u, EXT.u0 - EDGE + hu, EXT.u1 + EDGE - hu);
+  const v = lim(p.v, EXT.v0 - EDGE - bottom + hv, EXT.v1 + EDGE + top - hv);
+  return { u: u, v: v, moved: Math.abs(u - p.u) > 1 || Math.abs(v - p.v) > 1 };
+}
+map.on('moveend', () => { const c = clampCenter(); if (c.moved) map.panTo(uvToLL(c.u, c.v), { animate: true, duration: 0.2 }); });
 
 // Grey out everything outside Little Saigon
 L.polygon([[[-85, -180], [-85, 180], [85, 180], [85, -180]], AREA_RING], {
