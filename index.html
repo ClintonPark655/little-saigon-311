@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Little Saigon 311 Map</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  html, body { margin: 0; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  #map { position: absolute; inset: 0; background: #e8e6e1; }
+  .bar { position: absolute; z-index: 1000; background: #fff; border-radius: 10px; box-shadow: 0 1px 6px rgba(0,0,0,.3); font-size: 13px; }
+  #toolbar { top: 10px; left: 56px; right: 10px; max-width: 520px; padding: 8px 10px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  #toolbar .hint { flex: 1 1 100%; color: #333; line-height: 1.3; }
+  button { font: inherit; border: 1px solid #c9ccd1; background: #f6f7f8; border-radius: 8px; padding: 6px 10px; cursor: pointer; }
+  button:hover { background: #eceef0; }
+  button.primary { background: #0b6bcb; color: #fff; border-color: #0b6bcb; }
+  button.danger { color: #b42318; }
+  button:disabled { opacity: .45; cursor: default; }
+  #count { margin-left: auto; font-weight: 600; }
+  #legend { bottom: 22px; left: 10px; padding: 8px 10px; }
+  #legend b { display: block; margin-bottom: 4px; }
+  #legend .row { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
+  #legend .sw { width: 18px; height: 12px; border-radius: 2px; border: 1px solid rgba(0,0,0,.25); }
+  #status { bottom: 22px; right: 10px; padding: 5px 9px; font-size: 12px; color: #444; max-width: 55%; }
+  #toast { position: absolute; z-index: 1100; top: 70px; left: 50%; transform: translateX(-50%); background: #222; color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 13px; opacity: 0; transition: opacity .25s; pointer-events: none; }
+  #toast.show { opacity: .95; }
+  .pin svg { filter: drop-shadow(0 1px 2px rgba(0,0,0,.45)); }
+  .popup-btn { margin-top: 6px; width: 100%; }
+  .leaflet-container { cursor: crosshair; }
+  .leaflet-marker-draggable { cursor: grab; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div id="toolbar" class="bar">
+  <div class="hint"><b>Tap the map</b> to drop a pin where you reported a 311. Drag a pin to move it. Tap a pin to delete it.</div>
+  <button id="undo">Undo last</button>
+  <button id="clear" class="danger">Clear all</button>
+  <button id="locate">My location</button>
+  <button id="testsubmit" class="primary" style="display:none">Submit (preview)</button>
+  <span id="count">0 pins</span>
+</div>
+
+<div id="legend" class="bar">
+  <b>311 reports per block</b>
+</div>
+<div id="status" class="bar">Loading reports…</div>
+<div id="toast"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<!-- Jotform widget API: only does anything when this page is loaded inside a Jotform form -->
+<script src="https://js.jotform.com/JotFormCustomWidget.min.js"></script>
+<script>
+/* ============================ SETTINGS ============================ */
+// URL of your deployed Apps Script web app (see Code.gs). Leave as '' to run in demo mode.
+const DATA_URL = '';
+
+// Approximate Little Saigon area (1st Ave to 14th Ave, E 12th St to Foothill Blvd) plus a little padding.
+// [south, west], [north, east]
+const AREA = L.latLngBounds([37.7770, -122.2590], [37.7995, -122.2275]);
+// What the map shows when it first opens
+const START_VIEW = L.latLngBounds([37.7815, -122.2535], [37.7975, -122.2300]);
+
+// Heat map cell size (about 175 m / roughly one city block each)
+const LAT_STEP = 0.0016, LNG_STEP = 0.0020;
+
+// Color bins: [minimum count, color, label]. Light = few reports, dark = many.
+const BINS = [
+  [1,  '#fde68a', '1 report'],
+  [2,  '#fbbf24', '2–3'],
+  [4,  '#f97316', '4–6'],
+  [7,  '#dc2626', '7–10'],
+  [11, '#7f1d1d', '11 or more']
+];
+
+// Refresh the heat map from Jotform this often (ms)
+const REFRESH_MS = 5 * 60 * 1000;
+/* ================================================================== */
+
+const inJotform = window.self !== window.top && typeof JFCustomWidget !== 'undefined';
+const demoMode = !DATA_URL;
+
+// ---- Map ----
+const map = L.map('map', {
+  maxBounds: AREA.pad(0.15), maxBoundsViscosity: 0.9,
+  minZoom: 14, maxZoom: 19, doubleClickZoom: false, zoomSnap: 0.5
+}).fitBounds(START_VIEW);
+
+// Light, Apple-Maps-like street map (OpenStreetMap data, CARTO Voyager style): streets, parks, businesses, landmarks.
+L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+  subdomains: 'abcd', maxZoom: 20,
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
+}).addTo(map);
+
+const heatLayer = L.layerGroup().addTo(map);
+
+// ---- State ----
+let pins = [];               // {marker}
+let serverPoints = [];       // [[lat,lng], ...] already submitted
+let localExtra = [];         // pins submitted in this session (shown right away)
+
+// ---- Helpers ----
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 2200);
+}
+function pinIcon(n) {
+  return L.divIcon({
+    className: 'pin', iconSize: [30, 40], iconAnchor: [15, 38], popupAnchor: [0, -34],
+    html: '<svg width="30" height="40" viewBox="0 0 30 40"><path d="M15 39C15 39 2 24 2 14a13 13 0 0 1 26 0c0 10-13 25-13 25z" fill="#0b6bcb" stroke="#fff" stroke-width="2"/><text x="15" y="19" text-anchor="middle" font-size="13" font-weight="700" fill="#fff" font-family="sans-serif">' + n + '</text></svg>'
+  });
+}
+function refreshPinUI() {
+  pins.forEach((p, i) => p.marker.setIcon(pinIcon(i + 1)));
+  document.getElementById('count').textContent = pins.length + (pins.length === 1 ? ' pin' : ' pins');
+  document.getElementById('undo').disabled = !pins.length;
+  document.getElementById('clear').disabled = !pins.length;
+}
+function addPin(latlng, silent) {
+  if (!AREA.contains(latlng)) { toast('That spot is outside the Little Saigon map area.'); return; }
+  const marker = L.marker(latlng, { draggable: true, icon: pinIcon(pins.length + 1) }).addTo(map);
+  const pin = { marker };
+  marker.on('click', () => {
+    const box = document.createElement('div');
+    box.innerHTML = '<div><b>Pin ' + (pins.indexOf(pin) + 1) + '</b></div>';
+    const del = document.createElement('button');
+    del.className = 'popup-btn danger'; del.textContent = 'Delete this pin';
+    del.onclick = () => { removePin(pin); map.closePopup(); };
+    box.appendChild(del);
+    marker.bindPopup(box).openPopup();
+  });
+  marker.on('dragend', () => {
+    if (!AREA.contains(marker.getLatLng())) { toast('Pin must stay inside the map area.'); }
+  });
+  pins.push(pin);
+  refreshPinUI();
+  if (!silent) pushValueToJotform();
+}
+function removePin(pin) {
+  map.removeLayer(pin.marker);
+  pins = pins.filter(p => p !== pin);
+  refreshPinUI(); pushValueToJotform();
+}
+function pinValue() {
+  // Stored in the Jotform submission as plain text, e.g. "37.789012,-122.243001 | 37.790001,-122.241500"
+  return pins.map(p => { const ll = p.marker.getLatLng(); return ll.lat.toFixed(6) + ',' + ll.lng.toFixed(6); }).join(' | ');
+}
+function parseValue(v) {
+  const out = [], re = /(-?\d{1,3}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)/g; let m;
+  while ((m = re.exec(String(v || '')))) out.push([parseFloat(m[1]), parseFloat(m[2])]);
+  return out;
+}
+
+// ---- Heat map (grid squares) ----
+function cellOf(lat, lng) {
+  return [Math.floor((lat - AREA.getSouth()) / LAT_STEP), Math.floor((lng - AREA.getWest()) / LNG_STEP)];
+}
+function colorFor(n) {
+  let c = null; BINS.forEach(b => { if (n >= b[0]) c = b[1]; }); return c;
+}
+function drawHeat() {
+  heatLayer.clearLayers();
+  const counts = {};
+  serverPoints.concat(localExtra).forEach(([lat, lng]) => {
+    const [r, c] = cellOf(lat, lng); const k = r + '_' + c; counts[k] = (counts[k] || 0) + 1;
+  });
+  Object.keys(counts).forEach(k => {
+    const [r, c] = k.split('_').map(Number), n = counts[k], color = colorFor(n);
+    if (!color) return;
+    const s = AREA.getSouth() + r * LAT_STEP, w = AREA.getWest() + c * LNG_STEP;
+    L.rectangle([[s, w], [s + LAT_STEP, w + LNG_STEP]], {
+      color: color, weight: 1, opacity: .9, fillColor: color, fillOpacity: .5, interactive: true
+    }).bindTooltip(n + (n === 1 ? ' report' : ' reports') + ' in this area', { sticky: true }).addTo(heatLayer);
+  });
+  const total = serverPoints.length + localExtra.length;
+  document.getElementById('status').textContent =
+    (demoMode ? 'DEMO DATA – not connected to Jotform. ' : '') + total + ' reports on the map';
+}
+
+// ---- Load submitted reports ----
+async function loadPoints() {
+  if (demoMode) {
+    // Made-up sample points so you can preview the colors
+    const seeds = [[37.7893,-122.2441,9],[37.7881,-122.2399,5],[37.7908,-122.2475,3],[37.7869,-122.2357,2],[37.7922,-122.2420,1],[37.7899,-122.2330,6]];
+    serverPoints = [];
+    seeds.forEach(([la, lo, n]) => { for (let i = 0; i < n; i++) serverPoints.push([la + (Math.random() - .5) * .0008, lo + (Math.random() - .5) * .001]); });
+    drawHeat(); return;
+  }
+  try {
+    const r = await fetch(DATA_URL, { cache: 'no-store' });
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    serverPoints = j.points || [];
+    localExtra = [];           // the server list now includes anything we submitted earlier
+    drawHeat();
+  } catch (e) {
+    document.getElementById('status').textContent = 'Could not load reports (' + e.message + ')';
+  }
+}
+
+// ---- Jotform widget hooks ----
+function pushValueToJotform() {
+  if (inJotform) { try { JFCustomWidget.sendData({ value: pinValue() }); } catch (e) {} }
+}
+function onSubmitted() {
+  // Show the new pins on the heat map right away, then re-read from Jotform shortly after.
+  pins.forEach(p => { const ll = p.marker.getLatLng(); localExtra.push([ll.lat, ll.lng]); });
+  drawHeat();
+  setTimeout(loadPoints, 4000);
+}
+if (inJotform) {
+  JFCustomWidget.subscribe('ready', () => {
+    try { JFCustomWidget.requestFrameResize({ height: 560 }); } catch (e) {}
+  });
+  // When someone opens an existing submission to edit it, load its pins back onto the map
+  JFCustomWidget.subscribe('populate', data => {
+    const v = (data && typeof data === 'object' && 'value' in data) ? data.value : data;
+    pins.forEach(p => map.removeLayer(p.marker)); pins = [];
+    parseValue(v).forEach(([la, lo]) => addPin(L.latLng(la, lo), true));
+    refreshPinUI();
+    if (pins.length) map.fitBounds(L.featureGroup(pins.map(p => p.marker)).getBounds().pad(0.6), { maxZoom: 17 });
+  });
+  JFCustomWidget.subscribe('submit', () => {
+    JFCustomWidget.sendSubmit({ valid: true, value: pinValue() });
+    onSubmitted();
+  });
+} else {
+  // Preview outside Jotform: show a test button
+  const b = document.getElementById('testsubmit'); b.style.display = '';
+  b.onclick = () => { if (!pins.length) { toast('Drop at least one pin first.'); return; } onSubmitted(); pins.forEach(p => map.removeLayer(p.marker)); pins = []; refreshPinUI(); toast('Preview only: nothing was saved.'); };
+}
+
+// ---- Wire up UI ----
+map.on('click', e => addPin(e.latlng));
+document.getElementById('undo').onclick = () => { const p = pins[pins.length - 1]; if (p) removePin(p); };
+document.getElementById('clear').onclick = () => { if (pins.length && confirm('Remove all ' + pins.length + ' pins?')) { pins.slice().forEach(p => map.removeLayer(p.marker)); pins = []; refreshPinUI(); pushValueToJotform(); } };
+document.getElementById('locate').onclick = () => {
+  if (!navigator.geolocation) { toast('Location is not available on this device.'); return; }
+  navigator.geolocation.getCurrentPosition(
+    pos => { const ll = L.latLng(pos.coords.latitude, pos.coords.longitude); if (AREA.contains(ll)) map.setView(ll, 17); else toast('You appear to be outside the map area.'); },
+    () => toast('Could not get your location.'), { enableHighAccuracy: true, timeout: 8000 });
+};
+
+// Legend
+(function () {
+  const lg = document.getElementById('legend');
+  BINS.forEach(b => { const r = document.createElement('div'); r.className = 'row'; r.innerHTML = '<span class="sw" style="background:' + b[1] + '"></span>' + b[2]; lg.appendChild(r); });
+})();
+
+refreshPinUI();
+loadPoints();
+setInterval(loadPoints, REFRESH_MS);
+</script>
+</body>
+</html>
